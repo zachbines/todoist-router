@@ -4,7 +4,6 @@ const crypto = require('crypto')
 const app = express()
 const PORT = process.env.PORT || 3000
 
-// capture raw body so the HMAC matches Todoist's signature exactly
 app.use(express.json({ verify: (req, _res, buf) => { req.rawBody = buf } }))
 
 function verifyTodoist(req) {
@@ -17,34 +16,52 @@ function verifyTodoist(req) {
   return a.length === b.length && crypto.timingSafeEqual(a, b)
 }
 
+async function fetchTask(itemId) {
+  const res = await fetch(`https://api.todoist.com/api/v1/tasks/${itemId}`, {
+    headers: { Authorization: `Bearer ${process.env.TODOIST_API_TOKEN}` }
+  })
+  if (!res.ok) throw new Error(`todoist task lookup ${res.status}`)
+  return res.json()
+}
+
+// Pick the Pushcut notification (and title) by task priority.
+// NOTE: Todoist's API priority is INVERTED vs the UI — API 4 === UI "P1" (urgent).
+function routeNotification(task) {
+  const urgent = process.env.PUSHCUT_URGENT_NOTIFICATION_NAME || 'UrgentTask'
+  const normal = process.env.PUSHCUT_NOTIFICATION_NAME || 'TodoistTaskReminder'
+  if (task.priority === 4) return { name: urgent, title: '🔴 Urgent' }
+  return { name: normal, title: 'Reminder' }
+}
+
+async function sendPushcut(name, { title, text }) {
+  const res = await fetch(`https://api.pushcut.io/v1/notifications/${encodeURIComponent(name)}`, {
+    method: 'POST',
+    headers: {
+      'API-Key': process.env.PUSHCUT_API_KEY,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ title, text })
+  })
+  if (!res.ok) throw new Error(`pushcut ${res.status} ${await res.text()}`)
+}
+
+// Health check (Railway pings this; also handy to open in a browser).
+app.get('/', (_req, res) => res.status(200).send('todoist-router ok'))
+
 app.post('/webhook', async (req, res) => {
   if (!verifyTodoist(req)) return res.sendStatus(401)
   res.status(200).send('ok') // ack first; Todoist retries on timeout/non-200
 
   const event = req.body
-  if (event.event_name !== 'item:added') return
+  if (event.event_name !== 'reminder:fired') return
 
-  const task = event.event_data
-  const target = process.env.TARGET_PROJECT_ID
-  const isHighPriority = task.labels && task.labels.includes('HighPriority')
-  if (task.project_id !== target && !isHighPriority) return
-
+  const reminder = event.event_data
   try {
-    await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        from: process.env.MAIL_FROM,    // Resend-verified sender
-        to: process.env.NOTIFY_EMAIL,   // your Apple ID inbox
-        subject: `HighPriority: ${task.content}`,
-        text: task.content
-      })
-    })
+    const task = await fetchTask(reminder.item_id)
+    const route = routeNotification(task)
+    await sendPushcut(route.name, { title: route.title, text: task.content })
   } catch (err) {
-    console.error('email failed:', err)
+    console.error('push failed:', err)
   }
 })
 
